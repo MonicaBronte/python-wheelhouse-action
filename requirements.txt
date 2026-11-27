@@ -1,5 +1,31 @@
-# Common test packages
-google
-pytest
-iniconfig
-pluggy
+# 内网 pip 镜像缺失包 — 外网下载清单
+# 生成：2026-11-27
+
+# 纯 Python 包（全平台通用，只需下一份）
+pysftp
+olefile
+rarfile
+cheroot
+flask
+flask-cors
+pypandoc
+
+# 含 C 扩展 / 平台相关（需按 Python 版本 + 架构分别下载）
+pycryptodome
+py7zr
+sqlalchemy
+greenlet
+watchdog
+cryptography
+asyncpg
+python-docx
+PyMuPDF
+pdfplumber
+PyYAML
+pyftpdlib
+
+# 必须锁版本：4.0 移除了 py3compat 模块，历史代码有依赖
+paramiko<4
+
+# glm-client 在 PyPI 上可能不存在（疑似内部包），确认来源后再放开
+# glm-client
