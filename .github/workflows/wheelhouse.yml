@@ -262,20 +262,32 @@ jobs:
             args+=(--pip-args "$PIP_ARGS")
           fi
 
-          if [ -z "${CONTAINER:-}" ]; then
-            args+=(--summary "$GITHUB_STEP_SUMMARY")
-            python scripts/download.py "${args[@]}"
-          else
-            # arm64 的 3.8–3.10 用 manylinux2014 容器里的原生 CPython
-            docker run --rm \
-              --user "$(id -u):$(id -g)" \
-              -e HOME=/tmp \
-              -e USER=runner \
-              -e LOGNAME=runner \
-              -e PIP_NO_CACHE_DIR=1 \
-              -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
-              -w "$GITHUB_WORKSPACE" \
-              "$CONTAINER" "$PYTHON_BIN" scripts/download.py "${args[@]}"
+          run_download() {
+            if [ -z "${CONTAINER:-}" ]; then
+              args+=(--summary "$GITHUB_STEP_SUMMARY")
+              python scripts/download.py "${args[@]}"
+            else
+              # arm64 的 3.8–3.10 用容器里的原生 CPython
+              docker run --rm \
+                --user "$(id -u):$(id -g)" \
+                -e HOME=/tmp \
+                -e USER=runner \
+                -e LOGNAME=runner \
+                -e PIP_NO_CACHE_DIR=1 \
+                -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+                -w "$GITHUB_WORKSPACE" \
+                "$CONTAINER" "$PYTHON_BIN" scripts/download.py "${args[@]}"
+            fi
+          }
+
+          set +e
+          run_download 2>&1 | tee "$RUNNER_TEMP/download-${TARGET_ID}.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then
+            msg=$(tail -n 15 "$RUNNER_TEMP/download-${TARGET_ID}.log" | tr '\n' ' ' | cut -c1-1800)
+            echo "::error title=Download failed (${TARGET_ID})::${msg}"
+            exit "$code"
           fi
 
       - name: Upload target files
