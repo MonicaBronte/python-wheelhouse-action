@@ -1,0 +1,9 @@
+# 在这里写你要安装的包，一行一个（PEP 508）。
+# 支持版本约束、extras、环境标记，例如：
+#   numpy==2.1.0
+#   requests>=2.32,<3
+#   pandas; python_version >= "3.10"
+#
+# 下面是占位示例，请替换成你自己的包；改完到
+# Actions -> python-wheelhouse -> Run workflow 运行。
+idna==3.10

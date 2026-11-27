@@ -1,0 +1,26 @@
+name: smoke
+
+# 小规模冒烟测试：验证 plan -> download -> pack -> bundle 全链路。
+# 默认只跑配置里的 A 机器（Linux x86_64 / Python 3.11），避免跑全量。
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/**'
+      - 'scripts/**'
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    uses: ./.github/workflows/wheelhouse.yml
+    with:
+      packages: '["idna==3.10", "six==1.17.0"]'
+      only: 'linux-amd64-cp312'
+      format: 'zip'
+      allow_sdist: false
+      on_error: 'fail'
+      retention_days: '3'
+    permissions:
+      contents: read

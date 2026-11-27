@@ -1,0 +1,49 @@
+# =============================================================================
+# Python Wheelhouse 固定范围
+#
+# python_versions × platforms 全量展开，每个组合一个 job。
+# 当前范围：3.8–3.12 × (linux amd64, linux arm64, windows amd64) = 15 个 job。
+#
+# linux arm64 的 3.8–3.10 没有 setup-python 官方构建，plan.py 会自动用
+# manylinux2014_aarch64 容器里的原生 CPython，不需要在这里额外配置。
+#
+# runner / python_arch 也可以省略，会自动推断：
+#   linux amd64    -> ubuntu-22.04      / x64
+#   linux arm64    -> ubuntu-24.04-arm  / arm64
+#   windows amd64  -> windows-2022      / x64
+# =============================================================================
+schema: 1
+
+# zip 或 tar.gz
+format: zip
+
+# 版本列表，按需增删；写 3.13t 表示 free-threaded
+python_versions:
+  - "3.8"
+  - "3.9"
+  - "3.10"
+  - "3.11"
+  - "3.12"
+
+platforms:
+  linux-amd64:
+    os: linux
+    arch: amd64
+
+  linux-arm64:
+    os: linux
+    arch: arm64
+
+  windows-amd64:
+    os: windows
+    arch: amd64
+
+# 需要更多平台时，复制一个块并加进 platforms，例如：
+#
+#   macos-arm64:
+#     os: macos
+#     arch: arm64
+#
+#   windows-arm64:
+#     os: windows
+#     arch: arm64

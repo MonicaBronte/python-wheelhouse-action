@@ -1,0 +1,8 @@
+.tmp/
+out/
+dist/
+staging/
+wheelhouse/
+plan.json
+__pycache__/
+*.pyc

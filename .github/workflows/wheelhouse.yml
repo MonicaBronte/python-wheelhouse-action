@@ -1,0 +1,369 @@
+name: python-wheelhouse
+
+# 用法：
+#  1) 改 requirements.txt 并 push -> on-requirements.yml 自动调用本 workflow
+#  2) Actions -> python-wheelhouse -> Run workflow，在 packages 里填 JSON 数组
+#  3) 同仓库其它 workflow 复用：uses: ./.github/workflows/wheelhouse.yml
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: '要安装的包：JSON 数组（["numpy==2.1.0","requests"]）或每行一个；留空则用 requirements_file'
+        type: string
+        default: ''
+      requirements_file:
+        description: 'requirements 文件路径（packages 为空时生效）'
+        type: string
+        default: 'requirements.txt'
+      only:
+        description: '只构建指定组合：id 或平台名，逗号分隔；留空=全部'
+        type: string
+        default: ''
+      format:
+        description: '打包格式：留空使用 config/wheelhouse.yml 的 format；也可填 zip / tar.gz'
+        type: string
+        default: ''
+      allow_sdist:
+        description: '没有 wheel 时是否回退到源码包（仅 native 模式支持）'
+        type: boolean
+        default: true
+      on_error:
+        description: '某台机器失败时：fail 直接失败；best-effort 尽量产出不完整 wheelhouse'
+        type: choice
+        options:
+          - fail
+          - best-effort
+        default: fail
+      index_url:
+        description: 'PyPI 索引；留空=https://pypi.org/simple（国内可用 https://pypi.tuna.tsinghua.edu.cn/simple）'
+        type: string
+        default: ''
+      extra_index_url:
+        description: '额外索引，逗号分隔'
+        type: string
+        default: ''
+      pip_args:
+        description: '附加 pip 参数（高级用法，例如 --pre）'
+        type: string
+        default: ''
+      cache:
+        description: '是否缓存 pip 下载（跨 workflow 复用，会占用仓库 cache 配额）'
+        type: boolean
+        default: false
+      retention_days:
+        description: 'artifact 保留天数（1-90）'
+        type: string
+        default: '14'
+      max_parallel:
+        description: '矩阵最大并行 job 数'
+        type: string
+        default: '10'
+      timeout_minutes:
+        description: '单个 job 超时（分钟）'
+        type: string
+        default: '60'
+
+  workflow_call:
+    inputs:
+      packages:
+        description: '包列表：JSON 数组或每行一个；为空则读取 requirements_file'
+        type: string
+        default: ''
+      requirements_file:
+        type: string
+        default: 'requirements.txt'
+      only:
+        description: '只构建指定组合：id 或平台名，逗号分隔；留空=全部'
+        type: string
+        default: ''
+      format:
+        description: '留空使用 config/wheelhouse.yml 的 format'
+        type: string
+        default: ''
+      allow_sdist:
+        type: boolean
+        default: true
+      on_error:
+        type: string
+        default: 'fail'
+      index_url:
+        type: string
+        default: ''
+      extra_index_url:
+        type: string
+        default: ''
+      pip_args:
+        type: string
+        default: ''
+      cache:
+        type: boolean
+        default: false
+      retention_days:
+        type: string
+        default: '14'
+      max_parallel:
+        type: string
+        default: '10'
+      timeout_minutes:
+        type: string
+        default: '60'
+    outputs:
+      artifact-name:
+        description: '最终汇总 artifact 名称'
+        value: ${{ jobs.bundle.outputs.artifact-name }}
+      machine-count:
+        description: '计划构建的机器数'
+        value: ${{ jobs.plan.outputs.count }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wheelhouse-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  # --------------------------------------------------------------------- #
+  # 1. 读取版本范围，生成 matrix
+  # --------------------------------------------------------------------- #
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+      format: ${{ steps.plan.outputs.format }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install YAML parser
+        run: python -m pip install --disable-pip-version-check "pyyaml>=6,<7"
+
+      - name: Build matrix
+        id: plan
+        env:
+          IN_PACKAGES: ${{ inputs.packages || '' }}
+          IN_REQUIREMENTS_FILE: ${{ inputs.requirements_file || 'requirements.txt' }}
+          IN_ONLY: ${{ inputs.only || '' }}
+          IN_FORMAT: ${{ inputs.format || '' }}
+          IN_ALLOW_SDIST: ${{ inputs.allow_sdist }}
+          IN_ON_ERROR: ${{ inputs.on_error }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          allow_sdist="${IN_ALLOW_SDIST:-true}"
+          on_error="${IN_ON_ERROR:-fail}"
+          args=(
+            --config config/wheelhouse.yml
+            --packages "${IN_PACKAGES:-}"
+            --requirements-file "$IN_REQUIREMENTS_FILE"
+            --only "${IN_ONLY:-}"
+            --format "${IN_FORMAT:-}"
+            --allow-sdist "$allow_sdist"
+            --on-error "$on_error"
+            --out "$GITHUB_WORKSPACE/plan.json"
+            --github-output "$GITHUB_OUTPUT"
+            --summary "$GITHUB_STEP_SUMMARY"
+          )
+          python scripts/plan.py "${args[@]}"
+
+      - name: Upload plan
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheelhouse-plan
+          path: plan.json
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------- #
+  # 2. 每个 Python × 平台组合一个 job
+  # --------------------------------------------------------------------- #
+  build:
+    name: ${{ matrix.id }}
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '60') }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel || '10') }}
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.setup_python }}
+          architecture: ${{ matrix.python_arch }}
+          check-latest: false
+
+      - name: Locate pip cache
+        id: pip-cache
+        if: inputs.cache && matrix.container == ''
+        shell: bash
+        run: echo "dir=$(python -m pip cache dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore pip cache
+        if: inputs.cache && matrix.container == ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.pip-cache.outputs.dir }}
+          key: pip-${{ runner.os }}-${{ runner.arch }}-${{ matrix.id }}-${{ hashFiles('requirements.txt', 'config/wheelhouse.yml') }}
+          restore-keys: |
+            pip-${{ runner.os }}-${{ runner.arch }}-${{ matrix.id }}-
+
+      - name: Download plan
+        uses: actions/download-artifact@v8
+        with:
+          name: wheelhouse-plan
+          path: .wheelhouse
+
+      - name: Download wheels
+        shell: bash
+        env:
+          PLAN_PATH: ${{ github.workspace }}/.wheelhouse/plan.json
+          TARGET_ID: ${{ matrix.id }}
+          OUT_DIR: ${{ github.workspace }}/out/${{ matrix.id }}
+          INDEX_URL: ${{ inputs.index_url }}
+          EXTRA_INDEX_URL: ${{ inputs.extra_index_url }}
+          PIP_ARGS: ${{ inputs.pip_args }}
+          CONTAINER: ${{ matrix.container }}
+          PYTHON_BIN: ${{ matrix.python_bin }}
+        run: |
+          set -euo pipefail
+          args=(
+            --plan "$PLAN_PATH"
+            --target-id "$TARGET_ID"
+            --out "$OUT_DIR"
+          )
+          if [ -n "${INDEX_URL:-}" ]; then
+            args+=(--index-url "$INDEX_URL")
+          fi
+          if [ -n "${EXTRA_INDEX_URL:-}" ]; then
+            IFS=',' read -ra urls <<< "$EXTRA_INDEX_URL"
+            for url in "${urls[@]}"; do
+              url="${url//[[:space:]]/}"
+              if [ -n "$url" ]; then
+                args+=(--extra-index-url "$url")
+              fi
+            done
+          fi
+          if [ -n "${PIP_ARGS:-}" ]; then
+            args+=(--pip-args "$PIP_ARGS")
+          fi
+
+          if [ -z "${CONTAINER:-}" ]; then
+            args+=(--summary "$GITHUB_STEP_SUMMARY")
+            python scripts/download.py "${args[@]}"
+          else
+            # arm64 的 3.8–3.10 用 manylinux2014 容器里的原生 CPython
+            docker run --rm \
+              --user "$(id -u):$(id -g)" \
+              -e HOME=/tmp \
+              -e USER=runner \
+              -e LOGNAME=runner \
+              -e PIP_NO_CACHE_DIR=1 \
+              -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+              -w "$GITHUB_WORKSPACE" \
+              "$CONTAINER" "$PYTHON_BIN" scripts/download.py "${args[@]}"
+          fi
+
+      - name: Upload target files
+        uses: actions/upload-artifact@v7
+        with:
+          name: target-${{ matrix.id }}
+          path: out/${{ matrix.id }}/
+          retention-days: ${{ fromJSON(inputs.retention_days || '14') }}
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------- #
+  # 3. 合并所有组合、去重，打成单个扁平压缩包
+  # --------------------------------------------------------------------- #
+  bundle:
+    name: bundle
+    needs:
+      - plan
+      - build
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      artifact-name: ${{ steps.archive.outputs.name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Download plan
+        uses: actions/download-artifact@v8
+        with:
+          name: wheelhouse-plan
+          path: .wheelhouse
+
+      - name: Download target artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: target-*
+          path: staging
+          merge-multiple: false
+
+      - name: Bundle
+        id: bundle
+        continue-on-error: true
+        shell: bash
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python scripts/bundle.py \
+            --plan .wheelhouse/plan.json \
+            --staging staging \
+            --out dist \
+            --run-id "$RUN_ID" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve archive path
+        id: archive
+        shell: bash
+        env:
+          FORMAT: ${{ needs.plan.outputs.format }}
+        run: |
+          set -euo pipefail
+          ext=zip
+          if [ "$FORMAT" = "tar.gz" ]; then ext=tar.gz; fi
+          name="python-wheelhouse-${GITHUB_RUN_ID}.${ext}"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "path=dist/$name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload archive
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.archive.outputs.path }}
+          archive: false
+          retention-days: ${{ fromJSON(inputs.retention_days || '14') }}
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Fail if incomplete
+        if: always() && steps.bundle.outcome != 'success'
+        shell: bash
+        run: |
+          echo "::error::有目标缺失或构建失败，详见上方汇总。"
+          exit 1

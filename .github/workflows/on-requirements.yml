@@ -1,0 +1,25 @@
+name: build-on-requirements
+
+# 修改 requirements.txt 或固定矩阵配置后自动构建。
+#
+# 为什么单独拆一个 caller：
+#   push 事件没有 inputs 上下文，而主 workflow 同时被 workflow_dispatch /
+#   workflow_call 使用；由这个 caller 通过 workflow_call 传入固定参数最稳。
+#
+# 想改 push 时的默认行为（例如只跑部分平台、改格式），改下面的 with: 即可。
+on:
+  push:
+    paths:
+      - requirements.txt
+      - config/wheelhouse.yml
+
+permissions:
+  contents: read
+
+jobs:
+  wheelhouse:
+    uses: ./.github/workflows/wheelhouse.yml
+    with:
+      requirements_file: requirements.txt
+    permissions:
+      contents: read
