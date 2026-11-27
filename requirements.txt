@@ -1,8 +1,5 @@
 # Common test packages
-requests==2.32.3
-numpy
-pandas
-
-# common test run
-
-# rerun with utf8 fix
+google
+pytest
+iniconfig
+pluggy
