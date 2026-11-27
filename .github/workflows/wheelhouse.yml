@@ -125,6 +125,8 @@ concurrency:
 env:
   PIP_DISABLE_PIP_VERSION_CHECK: '1'
   PYTHONUNBUFFERED: '1'
+  # Windows 默认 cp1252，打印中文汇总会 UnicodeEncodeError
+  PYTHONIOENCODING: 'utf-8'
 
 jobs:
   # --------------------------------------------------------------------- #
@@ -273,6 +275,7 @@ jobs:
                 -e HOME=/tmp \
                 -e USER=runner \
                 -e LOGNAME=runner \
+                -e PYTHONIOENCODING=utf-8 \
                 -e PIP_NO_CACHE_DIR=1 \
                 -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
                 -w "$GITHUB_WORKSPACE" \

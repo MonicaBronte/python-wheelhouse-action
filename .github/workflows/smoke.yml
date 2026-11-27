@@ -17,7 +17,7 @@ jobs:
     uses: ./.github/workflows/wheelhouse.yml
     with:
       packages: '["idna==3.10", "six==1.17.0"]'
-      only: 'windows-amd64-cp312'
+      only: 'linux-amd64-cp312,windows-amd64-cp312'
       format: 'zip'
       allow_sdist: false
       on_error: 'fail'
