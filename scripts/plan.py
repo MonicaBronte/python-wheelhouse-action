@@ -28,7 +28,8 @@ from common import (  # noqa: E402
 )
 
 MAX_JOBS = 256
-CONTAINER_IMAGE = "quay.io/pypa/manylinux2014_aarch64"
+MANYLINUX_IMAGE = "quay.io/pypa/manylinux2014_aarch64"
+PY38_IMAGE = "python:3.8-bullseye"
 
 # (os, 规范化后的 arch) -> (默认 runner, 默认 setup-python architecture)
 RUNNER_DEFAULTS: dict[tuple[str, str], tuple[str, str]] = {
@@ -278,6 +279,10 @@ def build_matrix(
     for platform_name, platform in platforms.items():
         for version in versions:
             use_container = needs_container(version, platform)
+            container_image = ""
+            python_bin = ""
+            if use_container:
+                container_image, python_bin = container_spec(version)
             if use_container and version.endswith("t"):
                 raise SystemExit(
                     f"{platform_name} / {version}: 容器模式不支持 free-threaded"
@@ -297,8 +302,8 @@ def build_matrix(
                 "implementation": "cp",
                 "abi": python_tag(version),
                 "platforms": [],
-                "container": CONTAINER_IMAGE if use_container else "",
-                "python_bin": container_python(version) if use_container else "",
+                "container": container_image if use_container else "",
+                "python_bin": python_bin if use_container else "",
             }
             entries.append(entry)
     return entries
@@ -314,9 +319,12 @@ def needs_container(version: str, platform: dict[str, Any]) -> bool:
     )
 
 
-def container_python(version: str) -> str:
+def container_spec(version: str) -> tuple[str, str]:
+    # 3.8 已从 manylinux2014 最新镜像中移除，改用官方 Python arm64 镜像
+    if version == "3.8":
+        return PY38_IMAGE, "/usr/local/bin/python"
     digits = version.replace(".", "")
-    return f"/opt/python/cp{digits}-cp{digits}/bin/python"
+    return MANYLINUX_IMAGE, f"/opt/python/cp{digits}-cp{digits}/bin/python"
 
 
 def filter_entries(entries: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
