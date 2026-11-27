@@ -285,7 +285,10 @@ jobs:
           code=${PIPESTATUS[0]}
           set -e
           if [ "$code" -ne 0 ]; then
-            msg=$(tail -n 15 "$RUNNER_TEMP/download-${TARGET_ID}.log" | tr '\n' ' ' | cut -c1-1800)
+            msg=$(grep -iE 'error|traceback|could not|no matching|failed|invalid' "$RUNNER_TEMP/download-${TARGET_ID}.log" | tail -n 12 | tr -d '\r' | tr '\n' ' ' | cut -c1-1800)
+            if [ -z "$msg" ]; then
+              msg=$(tail -n 20 "$RUNNER_TEMP/download-${TARGET_ID}.log" | tr -d '\r' | tr '\n' ' ' | cut -c1-1800)
+            fi
             echo "::error title=Download failed (${TARGET_ID})::${msg}"
             exit "$code"
           fi
