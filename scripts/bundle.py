@@ -135,6 +135,9 @@ def merge_targets(
     for target in plan["targets"]:
         target_id = target["id"]
         source = staging / f"target-{target_id}"
+        # download-artifact 在 pattern 只匹配一个 artifact 时会直接解到 path 根目录
+        if not source.exists() and len(plan["targets"]) == 1 and (staging / "manifest.json").exists():
+            source = staging
         entry = {
             "id": target_id,
             "python": target["python"],
