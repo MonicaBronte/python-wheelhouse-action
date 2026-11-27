@@ -4,3 +4,5 @@ numpy
 pandas
 
 # common test run
+
+# rerun with utf8 fix
