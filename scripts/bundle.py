@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""把各组合的 wheelhouse 合并成一个扁平目录，去重后打成单个压缩包。
+"""把各组合的 wheelhouse 合并、去重，并按已交付 state 生成 delta 或 full 压缩包。
 
-最终压缩包解压后没有子目录：wheel/sdist、每个组合的 lock/manifest/安装脚本
-全部在同一层。同一个 wheel 在多个组合中出现时只保留一份。
+delta 模式只把 state 里没有（或 sha256 变了）的文件打进压缩包；元数据
+（index/state/lock/manifest/install）每次都带，方便内网合并。
 """
 
 from __future__ import annotations
@@ -31,13 +31,18 @@ from common import (  # noqa: E402
     write_text,
 )
 
+STATE_SCHEMA = 1
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="合并成扁平 wheelhouse 并打成一个压缩包")
+    parser = argparse.ArgumentParser(description="生成 delta/full 扁平 wheelhouse")
     parser.add_argument("--plan", required=True)
     parser.add_argument("--staging", required=True)
     parser.add_argument("--out", default="dist")
     parser.add_argument("--run-id", default="")
+    parser.add_argument("--mode", default="delta", choices=["delta", "full"])
+    parser.add_argument("--state", default=".wheelhouse/state.json")
+    parser.add_argument("--update-state", default="true", help="true/false")
     parser.add_argument("--fail-on-missing", default="", help="留空则按 plan.json 的 on_error 决定")
     parser.add_argument("--summary", default="")
     return parser.parse_args(argv)
@@ -57,6 +62,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.fail_on_missing
         else plan["options"].get("on_error", "fail") == "fail"
     )
+    update_state = str2bool(args.update_state)
+
+    state_path = Path(args.state)
+    old_files = load_state(state_path)
 
     staging = Path(args.staging)
     out = Path(args.out)
@@ -64,42 +73,80 @@ def main(argv: list[str] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     flat = Path(tempfile.mkdtemp(prefix="wheelhouse-flat-", dir=str(out.parent)))
+    pack = Path(tempfile.mkdtemp(prefix="wheelhouse-pack-", dir=str(out.parent)))
     try:
-        entries, stats = merge_targets(plan, staging, flat)
+        entries, stats, artifacts = merge_targets(plan, staging, flat)
         counts = {"planned": len(entries), "ok": 0, "partial": 0, "failed": 0, "missing": 0}
         for entry in entries:
             counts[entry["status"]] = counts.get(entry["status"], 0) + 1
 
-        archive_name = f"python-wheelhouse-{args.run_id or 'latest'}{suffix}"
+        current_files = {item["name"]: item["sha256"] for item in artifacts}
+        if args.mode == "full":
+            selected = list(artifacts)
+            new_state = {"schema": STATE_SCHEMA, "files": dict(current_files)}
+        else:
+            selected = [
+                item
+                for item in artifacts
+                if old_files.get(item["name"]) != item["sha256"]
+            ]
+            merged = dict(old_files)
+            merged.update(current_files)
+            new_state = {"schema": STATE_SCHEMA, "files": merged}
+
+        selected_names = {item["name"] for item in selected}
+        for item in selected:
+            shutil.copy2(item["path"], pack / item["name"])
+        for target in plan["targets"]:
+            copy_target_metadata(target, plan, staging, pack)
+
+        archive_name = f"python-wheelhouse-{args.mode}-{args.run_id or 'latest'}{suffix}"
         index = {
             "schema": SCHEMA,
             "generator": GENERATOR,
             "created_at": utcnow(),
             "run_id": args.run_id,
+            "mode": args.mode,
             "format": fmt,
             "flat": True,
             "archive": archive_name,
+            "state_file": "state.json",
             "counts": counts,
-            "unique_files": stats["unique"],
+            "total_files": len(artifacts),
+            "new_files": len(selected),
+            "skipped_files": len(artifacts) - len(selected),
             "duplicate_files": stats["duplicates"],
             "total_size": stats["size"],
+            "files": {
+                item["name"]: {
+                    "sha256": item["sha256"],
+                    "size": item["size"],
+                    "included": item["name"] in selected_names,
+                }
+                for item in artifacts
+            },
             "targets": entries,
         }
 
-        write_json(flat / "index.json", index)
-        write_text(flat / "README.txt", render_readme(index))
-        write_checksums(flat)
+        write_json(pack / "index.json", index)
+        write_json(pack / "state.json", new_state)
+        write_text(pack / "README.txt", render_readme(index))
+        write_checksums(pack)
 
         archive = out / archive_name
-        create_archive(flat, archive, fmt, arc_root="")
+        create_archive(pack, archive, fmt, arc_root="")
         write_text(out / f"{archive_name}.sha256", f"{sha256_file(archive)}  {archive_name}\n")
-        shutil.copy2(flat / "index.json", out / "index.json")
+        shutil.copy2(pack / "index.json", out / "index.json")
+
+        if update_state:
+            write_json(state_path, new_state)
 
         summary = render_summary(index, archive)
         print(summary)
         append_summary(args.summary, summary)
     finally:
         shutil.rmtree(flat, ignore_errors=True)
+        shutil.rmtree(pack, ignore_errors=True)
 
     for entry in entries:
         if entry["status"] == "missing":
@@ -121,23 +168,36 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# 合并与去重
+# state
+# --------------------------------------------------------------------------- #
+def load_state(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(f"无法读取 state 文件 {path}: {exc}")
+    if data.get("schema") != STATE_SCHEMA or not isinstance(data.get("files"), dict):
+        raise SystemExit(f"state 文件格式不正确: {path}")
+    return {str(key): str(value) for key, value in data["files"].items()}
+
+
+# --------------------------------------------------------------------------- #
+# 合并
 # --------------------------------------------------------------------------- #
 def merge_targets(
     plan: dict,
     staging: Path,
     flat: Path,
-) -> tuple[list[dict], dict]:
+) -> tuple[list[dict], dict, list[dict]]:
     entries: list[dict] = []
     stats = {"unique": 0, "duplicates": 0, "size": 0}
+    artifacts: list[dict] = []
     seen: dict[str, str] = {}
 
     for target in plan["targets"]:
         target_id = target["id"]
-        source = staging / f"target-{target_id}"
-        # download-artifact 在 pattern 只匹配一个 artifact 时会直接解到 path 根目录
-        if not source.exists() and len(plan["targets"]) == 1 and (staging / "manifest.json").exists():
-            source = staging
+        source = source_dir(target_id, plan, staging)
         entry = {
             "id": target_id,
             "python": target["python"],
@@ -155,12 +215,12 @@ def merge_targets(
             "errors": [],
         }
 
-        manifest_path = source / "manifest.json"
         if not source.exists():
             entry["errors"] = ["未生成 wheelhouse：构建 job 失败、被取消或未运行"]
             entries.append(entry)
             continue
 
+        manifest_path = source / "manifest.json"
         manifest = None
         if manifest_path.exists():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -188,21 +248,38 @@ def merge_targets(
                 seen[artifact.name] = digest
                 stats["unique"] += 1
                 stats["size"] += destination.stat().st_size
+                artifacts.append(
+                    {
+                        "name": artifact.name,
+                        "path": destination,
+                        "sha256": digest,
+                        "size": destination.stat().st_size,
+                    }
+                )
             entry["files"].append(artifact.name)
 
-        copy_target_metadata(source, flat, target_id)
         entries.append(entry)
 
-    return entries, stats
+    return entries, stats, artifacts
 
 
-def copy_target_metadata(source: Path, flat: Path, target_id: str) -> None:
+def source_dir(target_id: str, plan: dict, staging: Path) -> Path:
+    source = staging / f"target-{target_id}"
+    # download-artifact 在 pattern 只匹配一个 artifact 时会直接解到 path 根目录
+    if not source.exists() and len(plan["targets"]) == 1 and (staging / "manifest.json").exists():
+        return staging
+    return source
+
+
+def copy_target_metadata(target: dict, plan: dict, staging: Path, pack: Path) -> None:
+    source = source_dir(target["id"], plan, staging)
+    if not source.exists():
+        return
+    target_id = target["id"]
     for name in ("requirements.in", "requirements.lock", "manifest.json"):
         path = source / name
-        if not path.exists():
-            continue
-        destination = flat / prefixed_name(name, target_id)
-        shutil.copy2(path, destination)
+        if path.exists():
+            shutil.copy2(path, pack / prefixed_name(name, target_id))
 
     lock_name = f"requirements-{target_id}.lock"
     for source_name, destination_name in (
@@ -213,7 +290,7 @@ def copy_target_metadata(source: Path, flat: Path, target_id: str) -> None:
         if not path.exists():
             continue
         text = path.read_text(encoding="utf-8").replace("requirements.lock", lock_name)
-        write_text(flat / destination_name, text, executable=source_name.endswith(".sh"))
+        write_text(pack / destination_name, text, executable=source_name.endswith(".sh"))
 
 
 def prefixed_name(name: str, target_id: str) -> str:
@@ -227,57 +304,61 @@ def prefixed_name(name: str, target_id: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# 归档内的说明与校验
+# 归档内文件
 # --------------------------------------------------------------------------- #
-def write_checksums(flat: Path) -> None:
+def write_checksums(pack: Path) -> None:
     lines = []
-    for path in sorted(flat.iterdir()):
+    for path in sorted(pack.iterdir()):
         if path.is_file() and path.name != "SHA256SUMS":
             lines.append(f"{sha256_file(path)}  {path.name}")
-    write_text(flat / "SHA256SUMS", "\n".join(lines) + "\n")
+    write_text(pack / "SHA256SUMS", "\n".join(lines) + "\n")
 
 
 def render_readme(index: dict) -> str:
+    is_delta = index["mode"] == "delta"
     lines = [
-        "Python Wheelhouse（扁平目录）",
+        "Python Wheelhouse " + ("增量包（delta）" if is_delta else "全量包（full）"),
         "=" * 60,
         f"archive      : {index['archive']}",
         f"created      : {index['created_at']}",
         f"targets      : {index['counts']['planned']}",
-        f"unique files : {index['unique_files']}",
-        f"deduplicated : {index['duplicate_files']}",
+        f"new files    : {index['new_files']}",
+        f"skipped      : {index['skipped_files']}",
+        f"total files  : {index['total_files']}",
         "",
-        "解压后所有 wheel/sdist 都在同一层，没有子目录；同名同内容的 wheel 只保留一份。",
+        "解压并合并到已有 mirror 目录：",
+        "  unzip -o <archive> -d /path/to/mirror",
         "",
-        "安装某个组合（先解压，进入本目录）：",
-        "  Linux/macOS : bash install-<id>.sh",
-        "  Windows     : powershell -ExecutionPolicy Bypass -File install-<id>.ps1",
-        "  或手动      : python -m pip install --no-index --find-links . -r requirements-<id>.lock",
+        "同名文件会被新版本覆盖；state.json 记录已交付文件，下次 delta 会跳过它们。",
+        "如果内网 mirror 为空或状态丢失，请用 workflow 的 mode=full 重新生成全量包。",
         "",
         "组合列表：",
     ]
     for entry in index["targets"]:
         lines.append(
-            f"  - {entry['id']}: {len(entry['files'])} files, {entry['package_count']} packages, "
-            f"{entry['status']}"
+            f"  - {entry['id']}: {len(entry['files'])} files, "
+            f"{entry['package_count']} packages, {entry['status']}"
         )
     if index["counts"]["missing"]:
         lines.append("")
-        lines.append("缺失组合：" + ", ".join(
-            entry["id"] for entry in index["targets"] if entry["status"] == "missing"
-        ))
+        lines.append(
+            "缺失组合："
+            + ", ".join(
+                entry["id"] for entry in index["targets"] if entry["status"] == "missing"
+            )
+        )
     return "\n".join(lines) + "\n"
 
 
 def render_summary(index: dict, archive: Path) -> str:
     counts = index["counts"]
     lines = [
-        "## Wheelhouse 汇总（扁平 + 去重）",
+        f"## Wheelhouse {index['mode']} 包（扁平 + 去重）",
         "",
         f"- 组合：**{counts['ok']}** 成功 / **{counts['partial']}** 不完整 / "
         f"**{counts['failed']}** 失败 / **{counts['missing']}** 缺失（共 {counts['planned']}）",
-        f"- 唯一文件：{index['unique_files']} 个；去重：{index['duplicate_files']} 个；"
-        f"内容大小：{human_size(index['total_size'])}",
+        f"- 当前文件：{index['total_files']} 个；本次新增：**{index['new_files']}** 个；"
+        f"跳过已交付：{index['skipped_files']} 个",
         f"- 交付压缩包：`{archive.name}`（{human_size(archive.stat().st_size)}）",
         "",
         "| 组合 | Python | 模式 | 包数 | 文件数 | 状态 |",

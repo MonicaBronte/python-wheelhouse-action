@@ -35,8 +35,8 @@ amd64 = 15 个 job**。
    `packages` 里填包名。
 4. 运行结束后下载 artifact：
 
-   - `python-wheelhouse-<run_id>.zip`（或 `.tar.gz`）：**最终交付物就是一个压缩包**，
-     解压后所有 wheel/sdist 和元数据都在同一层；
+   - `python-wheelhouse-delta-<run_id>.zip`：默认**增量包**，只含 state 中未交付的文件；
+   - `python-wheelhouse-full-<run_id>.zip`：`mode=full` 时的全量包；
    - `target-<id>`：每个组合的中间 artifact，例如 `target-linux-amd64-cp312`，
      只用于 workflow 内部汇总，不是最终交付。
 
@@ -85,6 +85,8 @@ native 组合            容器组合
 | `format` | YAML 的 `format` | `zip` 或 `tar.gz`；留空用 YAML 默认 |
 | `allow_sdist` | `true` | 先只下 wheel；失败后是否回退 `.tar.gz`/`.zip` 源码包 |
 | `on_error` | `fail` | `fail`：任一组合失败则 workflow 失败；`best-effort`：逐包下载，尽量产出 |
+| `mode` | `delta` | `delta` 只打包 state 中未交付的文件；`full` 打全量并重置 state |
+| `update_state` | `true` | 上传成功后是否把 `.wheelhouse/state.json` 自动提交回仓库 |
 | `index_url` | 空（PyPI） | 主索引；国内可填 `https://pypi.tuna.tsinghua.edu.cn/simple` |
 | `extra_index_url` | 空 | 额外索引，逗号分隔 |
 | `pip_args` | 空 | 透传给 `pip download` 的参数，例如 `--pre`、`--proxy ...` |
@@ -171,37 +173,82 @@ runner 对照：
 
 不写进 `python_versions` / `platforms` 的组合不会下载。
 
-## 5. 产物：一个扁平压缩包
+## 5. 产物：delta / full 扁平压缩包
 
-最终 artifact 就是压缩包本身：`python-wheelhouse-<run_id>.zip`（或 `.tar.gz`）。
-解压后**没有子目录**，所有 wheel/sdist 和元数据都在同一层：
+最终 artifact 是一个压缩包：
+
+- 默认 `mode=delta`：`python-wheelhouse-delta-<run_id>.zip`，只包含 **state 里没有的** wheel/sdist；
+- 手动 `mode=full`：`python-wheelhouse-full-<run_id>.zip`，包含当前全量。
+
+两者解压后都**没有子目录**，所有文件在同一层。
+
+### 5.1 增量逻辑
+
+`.wheelhouse/state.json` 由 workflow 自动提交，记录已交付的 `文件名 -> sha256`：
+
+```json
+{"schema": 1, "files": {"idna-3.10-py3-none-any.whl": "sha256..."}}
+```
+
+每次构建：
+
+1. 照常下载全部依赖；
+2. 计算每个文件的 sha256；
+3. state 中同名同 hash → **不放进 delta**；
+4. 新文件 → 放进 delta；
+5. 上传成功后，把新增文件写回 state 并提交回仓库。
+
+所以：
+
+- 第一次 state 为空，delta 实际上就是全量；
+- 依赖没变时，delta 只有 `index.json`、lock、manifest、install 等元数据，通常几 KB；
+- 只升级一个包时，delta 里只有这个包的新 wheel。
+
+### 5.2 压缩包内容
+
+delta 示例：
 
 ```text
-numpy-2.1.0-cp311-cp311-manylinux_2_17_x86_64.whl
-numpy-2.1.0-cp312-cp312-manylinux_2_17_x86_64.whl
-uwsgi-2.0.28.tar.gz
-idna-3.10-py3-none-any.whl
-six-1.17.0-py2.py3-none-any.whl
+idna-3.10-py3-none-any.whl        # 本次新增才出现
+uwsgi-2.0.28.tar.gz               # 本次新增才出现
 requirements-linux-amd64-cp311.in
 requirements-linux-amd64-cp311.lock
 manifest-linux-amd64-cp311.json
 install-linux-amd64-cp311.sh
 install-linux-amd64-cp311.ps1
-requirements-linux-arm64-cp310.lock
 ...
 index.json
+state.json
 README.txt
 SHA256SUMS
 ```
 
-- **去重**：同名且内容相同的 wheel（典型是 `py3-none-any` 纯 Python 包）只保留一份；
-  不同 Python/平台的 wheel 文件名不同，不会互相覆盖。
-- 每个组合的 `requirements-<id>.lock`、`manifest-<id>.json`、`install-<id>.sh/.ps1`
-  都在同一层，靠 `<id>` 前缀区分。
-- `index.json` 记录每个组合用了哪些 wheel、包列表、lock/install 文件名。
-- 导入内网镜像库时，直接取这一层的 `.whl`；`requirements-*.lock` 可以给对应机器安装用。
+- wheels/sdists 只含新增；
+- lock/manifest/install 每次都是最新版，方便覆盖；
+- `index.json` 描述当前完整 pool，已交付但本次跳过的文件标记 `included: false`；
+- `state.json` 是本次更新后的累计清单，内网可以导入 SQLite。
 
-安装某个组合（解压后进入该目录）：
+`SHA256SUMS` 覆盖本次压缩包内所有文件。
+
+### 5.3 内网合并
+
+```bash
+unzip -o python-wheelhouse-delta-<run_id>.zip -d /path/to/mirror
+```
+
+同名文件覆盖，旧文件保留。`index.json` 可以用来校验当前 mirror 是否完整。
+
+### 5.4 全量恢复
+
+如果内网 mirror 为空、state 丢失，或漏掉了某个 delta：
+
+```text
+Actions -> python-wheelhouse -> Run workflow -> mode = full
+```
+
+full 会包含当前全量文件，并把 `state.json` 重置为当前文件集合。建议定期留一个 full 基线。
+
+### 5.5 安装
 
 ```bash
 # Linux
@@ -214,7 +261,8 @@ powershell -ExecutionPolicy Bypass -File .\install-windows-amd64-cp312.ps1
 python -m pip install --no-index --find-links . -r requirements-linux-amd64-cp312.lock
 ```
 
-`SHA256SUMS` 覆盖压缩包内所有文件；`index.json` 可以让你先查清楚哪个组合需要哪些文件。
+> state 自动提交要求 workflow 有 `contents: write` 权限；如果 main 有分支保护，
+> 需要允许 GitHub Actions 推送，否则上传后的 state 提交会失败。
 
 ## 6. 关键设计说明
 
@@ -358,6 +406,7 @@ A：GitHub 单次 matrix 上限 256 个 job；脚本会提前报错。删掉 `py
 │   ├── wheelhouse.yml      # 主 workflow（workflow_dispatch + workflow_call）
 │   ├── on-requirements.yml # push 到 requirements.txt / config 时调用主 workflow
 │   └── smoke.yml           # 小规模冒烟测试
+├── .wheelhouse/state.json  # 已交付文件清单（workflow 自动提交）
 ├── config/wheelhouse.yml   # 固定范围：python_versions + platforms
 ├── scripts/
 │   ├── plan.py             # 版本 × 平台 -> matrix

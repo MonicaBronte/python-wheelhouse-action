@@ -9,6 +9,8 @@ name: build-on-requirements
 # 想改 push 时的默认行为（例如只跑部分平台、改格式），改下面的 with: 即可。
 on:
   push:
+    branches:
+      - main
     paths:
       - requirements.txt
       - config/wheelhouse.yml

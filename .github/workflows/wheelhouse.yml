@@ -34,6 +34,17 @@ on:
           - fail
           - best-effort
         default: fail
+      mode:
+        description: 'delta 只打包新增文件；full 打全量并重置 state'
+        type: choice
+        options:
+          - delta
+          - full
+        default: delta
+      update_state:
+        description: '是否把本次 state 自动提交回仓库'
+        type: boolean
+        default: true
       index_url:
         description: 'PyPI 索引；留空=https://pypi.org/simple（国内可用 https://pypi.tuna.tsinghua.edu.cn/simple）'
         type: string
@@ -86,6 +97,13 @@ on:
       on_error:
         type: string
         default: 'fail'
+      mode:
+        description: 'delta 或 full'
+        type: string
+        default: 'delta'
+      update_state:
+        type: boolean
+        default: true
       index_url:
         type: string
         default: ''
@@ -119,7 +137,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: wheelhouse-${{ github.workflow }}-${{ github.ref }}
+  group: wheelhouse-${{ github.repository }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -317,6 +335,8 @@ jobs:
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
     outputs:
       artifact-name: ${{ steps.archive.outputs.name }}
     steps:
@@ -346,6 +366,8 @@ jobs:
         shell: bash
         env:
           RUN_ID: ${{ github.run_id }}
+          MODE: ${{ inputs.mode }}
+          UPDATE_STATE: ${{ inputs.update_state }}
         run: |
           set -euo pipefail
           python scripts/bundle.py \
@@ -353,6 +375,8 @@ jobs:
             --staging staging \
             --out dist \
             --run-id "$RUN_ID" \
+            --mode "$MODE" \
+            --update-state "$UPDATE_STATE" \
             --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Resolve archive path
@@ -360,11 +384,12 @@ jobs:
         shell: bash
         env:
           FORMAT: ${{ needs.plan.outputs.format }}
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           ext=zip
           if [ "$FORMAT" = "tar.gz" ]; then ext=tar.gz; fi
-          name="python-wheelhouse-${GITHUB_RUN_ID}.${ext}"
+          name="python-wheelhouse-${MODE}-${GITHUB_RUN_ID}.${ext}"
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "path=dist/$name" >> "$GITHUB_OUTPUT"
 
@@ -378,6 +403,21 @@ jobs:
           retention-days: ${{ fromJSON(inputs.retention_days || '14') }}
           overwrite: true
           if-no-files-found: error
+
+      - name: Commit state
+        if: success() && inputs.update_state && steps.bundle.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .wheelhouse/state.json
+          if git diff --cached --quiet; then
+            echo "state unchanged"
+            exit 0
+          fi
+          git commit -m "chore: update wheelhouse state [skip ci]"
+          git push
 
       - name: Fail if incomplete
         if: always() && steps.bundle.outcome != 'success'

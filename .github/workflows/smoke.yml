@@ -18,6 +18,8 @@ jobs:
     with:
       packages: '["idna==3.10", "six==1.17.0"]'
       only: 'linux-amd64-cp312,windows-amd64-cp312'
+      mode: 'full'
+      update_state: false
       format: 'zip'
       allow_sdist: false
       on_error: 'fail'
