@@ -16,7 +16,7 @@ on:
       - config/wheelhouse.yml
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   wheelhouse:
@@ -24,4 +24,4 @@ jobs:
     with:
       requirements_file: requirements.txt
     permissions:
-      contents: read
+      contents: write

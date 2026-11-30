@@ -10,7 +10,7 @@ on:
       - 'scripts/**'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   smoke:
@@ -25,4 +25,4 @@ jobs:
       on_error: 'fail'
       retention_days: '3'
     permissions:
-      contents: read
+      contents: write
