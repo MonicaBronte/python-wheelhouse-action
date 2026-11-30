@@ -29,3 +29,5 @@ paramiko<4
 
 # glm-client 在 PyPI 上可能不存在（疑似内部包），确认来源后再放开
 # glm-client
+
+# delta state bootstrap
