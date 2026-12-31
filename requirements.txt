@@ -23,6 +23,19 @@ PyMuPDF
 pdfplumber
 PyYAML
 pyftpdlib
+httptools
+watchfiles
+bcrypt==4.3.0
+pydantic==1.10.24
+pydantic-core
+# 2.33.2 要求 Python >= 3.9，3.8 组合会跳过这行，由上一行解析到兼容版本
+pydantic-core==2.33.2; python_version >= "3.9"
+
+# faiss 在 PyPI 上只有 cp27–cp37 的旧 wheel，没有 3.8+ / Windows 包，改用官方 faiss-cpu
+faiss-cpu
+
+# 仅发布源码包（需回退 sdist 在目标机上编译）
+hnswlib
 
 # 必须锁版本：4.0 移除了 py3compat 模块，历史代码有依赖
 paramiko<4
